@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111613">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>Contador de séries</title>
+<style>
+:root{--bg:#111613;--surface:#1a211d;--text:#eef3ee;--muted:#9aaa9f;--blue:#165494;--track:#27332c}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font-family:Roboto,system-ui,sans-serif}
+body{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:env(safe-area-inset-top) 24px env(safe-area-inset-bottom)}
+main{width:100%;max-width:420px;display:flex;flex-direction:column;align-items:center;gap:20px}
+.stats{display:flex;gap:48px;text-align:center}
+.stats .label{color:var(--muted);font-size:1.2rem}
+.stats .num{font-size:4.2rem;font-weight:700;line-height:1.05}
+.stats .sub{color:var(--muted);font-size:1.1rem}
+.ring{position:relative;width:min(78vw,320px);aspect-ratio:1}
+.ring svg{width:100%;height:100%;transform:rotate(-90deg)}
+.ring circle{fill:none;stroke-width:16;stroke-linecap:round}
+.track{stroke:var(--track)}
+.bar{stroke:var(--blue);transition:stroke-dashoffset .25s linear}
+.center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.time{font-size:4rem;font-weight:700;font-variant-numeric:tabular-nums}
+.state{color:var(--muted);font-size:1.2rem}
+.btns{width:100%;display:flex;flex-direction:column;gap:12px}
+button{font:inherit;cursor:pointer;border-radius:14px;min-height:56px;font-size:1.25rem;font-weight:600}
+.primary{background:var(--blue);color:var(--text);border:0}
+.secondary{background:transparent;color:var(--text);border:2px solid var(--text)}
+.link{background:none;border:0;color:var(--muted);min-height:44px;font-weight:500}
+.cfg{display:flex;align-items:center;gap:14px;color:var(--muted)}
+.cfg button{min-height:40px;width:40px;border-radius:50%;background:var(--surface);border:0;color:var(--text);font-size:1.4rem}
+.hidden{display:none!important}
+button:focus-visible{outline:3px solid #6fa8e8;outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+  <div class="stats">
+    <div><div class="label">Séries</div><div class="num" id="series">0</div><div class="sub">de 4</div></div>
+    <div><div class="label">Exercícios</div><div class="num" id="ex">0</div><div class="sub">concluídos</div></div>
+  </div>
+  <div class="ring">
+    <svg viewBox="0 0 220 220"><circle class="track" cx="110" cy="110" r="100"/><circle class="bar" id="bar" cx="110" cy="110" r="100"/></svg>
+    <div class="center"><div class="time" id="time">1:00</div><div class="state" id="state">Pronto</div></div>
+  </div>
+  <div class="cfg" id="cfg"><button id="minus" aria-label="Diminuir descanso">−</button><span id="restLabel">Descanso: 60 s</span><button id="plus" aria-label="Aumentar descanso">+</button></div>
+  <div class="btns">
+    <button class="primary" id="done">Terminei uma série</button>
+    <button class="secondary hidden" id="skip">Pular descanso</button>
+    <button class="secondary hidden" id="install">Instalar app</button>
+    <button class="link" id="reset">Zerar tudo</button>
+  </div>
+</main>
+<script>
+const SERIES_PER_EX = 4, C = 2*Math.PI*100;
+const $ = id => document.getElementById(id);
+const bar = $('bar'); bar.style.strokeDasharray = C;
+let S = {series:0, ex:0, restEnd:0, restTotal:60, restSecs:60};
+try { Object.assign(S, JSON.parse(localStorage.getItem('contador')||'{}')); } catch(e){}
+const save = () => { try{localStorage.setItem('contador',JSON.stringify(S));}catch(e){} };
+const fmt = s => Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+
+let swReg = null, wake = null, lastShown = -1, audioCtx = null;
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').then(r => swReg = r).catch(()=>{});
+
+function beep(){
+  try{
+    audioCtx = audioCtx || new (window.AudioContext||window.webkitAudioContext)();
+    [0,0.25,0.5].forEach(t=>{
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(audioCtx.destination);
+      g.gain.setValueAtTime(.25, audioCtx.currentTime+t);
+      g.gain.exponentialRampToValueAtTime(.001, audioCtx.currentTime+t+.2);
+      o.start(audioCtx.currentTime+t); o.stop(audioCtx.currentTime+t+.2);
+    });
+  }catch(e){}
+  if (navigator.vibrate) navigator.vibrate([300,150,300,150,300]);
+}
+
+async function notify(title, body, extra){
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try{
+    const reg = swReg || await navigator.serviceWorker.ready;
+    await reg.showNotification(title, Object.assign({
+      body, tag:'descanso', icon:'icon-192.png', badge:'icon-192.png', silent:true
+    }, extra||{}));
+  }catch(e){}
+}
+async function closeNotif(){
+  try{
+    const reg = swReg || await navigator.serviceWorker.ready;
+    (await reg.getNotifications({tag:'descanso'})).forEach(n=>n.close());
+  }catch(e){}
+}
+async function lockScreen(){
+  try{ if ('wakeLock' in navigator && !wake) { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release',()=>wake=null); } }catch(e){}
+}
+function unlockScreen(){ try{ wake && wake.release(); }catch(e){} wake=null; }
+
+function startRest(){
+  S.restTotal = S.restSecs; S.restEnd = Date.now() + S.restSecs*1000;
+  lastShown = -1; save(); lockScreen(); tick();
+}
+function finishRest(){
+  S.restEnd = 0; save(); unlockScreen(); beep();
+  notify('Descanso acabou!', 'Hora da próxima série 💪', {silent:false, renotify:true, vibrate:[300,150,300,150,300], requireInteraction:true});
+  render();
+}
+function stopRest(){ S.restEnd = 0; save(); unlockScreen(); closeNotif(); render(); }
+
+function remaining(){ return S.restEnd ? Math.max(0, Math.ceil((S.restEnd-Date.now())/1000)) : 0; }
+
+function render(){
+  const resting = S.restEnd > 0, rem = remaining();
+  $('series').textContent = S.series; $('ex').textContent = S.ex;
+  $('time').textContent = fmt(resting ? rem : S.restSecs);
+  $('state').textContent = resting ? 'Descansando' : 'Pronto';
+  const frac = resting ? Math.max(0, (S.restEnd-Date.now())/1000)/S.restTotal : 1;
+  bar.style.strokeDashoffset = C*(1-Math.min(1,frac));
+  $('done').textContent = S.series>0 || S.ex>0 ? 'Terminei outra série' : 'Terminei uma série';
+  $('skip').classList.toggle('hidden', !resting);
+  $('cfg').classList.toggle('hidden', resting);
+  $('restLabel').textContent = 'Descanso: ' + S.restSecs + ' s';
+  document.title = resting ? fmt(rem)+' · Descansando' : 'Contador de séries';
+}
+function tick(){
+  if (S.restEnd){
+    const rem = remaining();
+    if (rem <= 0) return finishRest();
+    if (rem !== lastShown){
+      lastShown = rem;
+      notify('Descansando · ' + fmt(rem), 'Série ' + (S.series||SERIES_PER_EX) + ' de ' + SERIES_PER_EX + ' · Exercícios: ' + S.ex);
+    }
+  }
+  render();
+}
+setInterval(tick, 250);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden){ if(S.restEnd) lockScreen(); tick(); }});
+
+$('done').onclick = async () => {
+  if ('Notification' in window && Notification.permission === 'default') { try{ await Notification.requestPermission(); }catch(e){} }
+  if (S.restEnd) closeNotif();
+  S.series++;
+  if (S.series >= SERIES_PER_EX){ S.series = 0; S.ex++; }
+  startRest();
+};
+$('skip').onclick = stopRest;
+let resetTimer = null;
+$('reset').onclick = () => {
+  if (!resetTimer) {
+    $('reset').textContent = 'Toque de novo para zerar';
+    resetTimer = setTimeout(() => { resetTimer = null; $('reset').textContent = 'Zerar tudo'; }, 3000);
+    return;
+  }
+  clearTimeout(resetTimer); resetTimer = null;
+  $('reset').textContent = 'Zerar tudo';
+  S.series = 0; S.ex = 0; stopRest();
+};
+$('minus').onclick = () => { S.restSecs = Math.max(15, S.restSecs-15); save(); render(); };
+$('plus').onclick = () => { S.restSecs = Math.min(300, S.restSecs+15); save(); render(); };
+
+let deferred = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferred = e; $('install').classList.remove('hidden'); });
+$('install').onclick = async () => { if(!deferred) return; deferred.prompt(); await deferred.userChoice; deferred = null; $('install').classList.add('hidden'); };
+window.addEventListener('appinstalled', () => $('install').classList.add('hidden'));
+
+tick();
+</script>
+</body>
+</html>
